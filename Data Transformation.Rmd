@@ -1,0 +1,517 @@
+---
+title: "NBA Draft Prediction"
+subtitle: "Data, an 80/20 holdout, and five fold cross-validation"
+author: "NBA Lottery Draft Project"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: default
+    highlight: tango
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: hide
+    self_contained: true
+params:
+  data: "upload/players.csv"
+  split_by: "draft_year"   # "draft_year" (whole classes) or "player" (random players)
+  holdout: 0.2
+  folds: 5
+  holdout_seed: 12345
+  fold_seed: 678
+---
+
+```{=html}
+<style>
+.main-container { max-width: 860px !important; }
+h1, h2, h3, h4 { font-family: inherit; }
+body { font-family: "Latin Modern Roman", "CMU Serif", Georgia, serif; color:#1a1a1a; background:#fff;
+       max-width: 860px; margin: 40px auto; padding: 0 20px; line-height: 1.6; font-size: 17px; }
+#header { text-align:center; margin-bottom: 36px; }
+h1.title { font-weight: 500; font-size: 2.1em; margin-bottom: 4px; }
+h3.subtitle, h4.author, h4.date { font-weight: 400; margin: 4px 0; color:#444; }
+h1 { font-size: 1.5em; margin-top: 2em; } h2 { font-size: 1.2em; margin-top: 1.6em; }
+.header-section-number { margin-right: .6em; }
+#TOC { border-top:1px solid #222; border-bottom:1px solid #222; padding: 6px 0; font-size:.95em; }
+#TOC ul { list-style:none; padding-left: 14px; }
+a { color:#1f5fae; text-decoration:none; }
+table { border-collapse: collapse; width: auto !important; margin: 14px auto 28px; font-size:.88em; max-width:100%;
+        border-top: 2px solid #222; border-bottom: 2px solid #222; }
+caption { padding-bottom: 8px; color:#1a1a1a; }
+th { border-bottom:1px solid #222; font-weight:600; }
+th, td { padding: 5px 12px; vertical-align: top; }
+tbody tr:hover { background:#e8f1fb; }
+img { display:block; margin: 10px auto; max-width:100%; height:auto; }
+.caption { text-align:center; font-size:.92em; margin-bottom: 24px; }
+pre { background:#f6f8fa; border:1px solid #e3e6ea; border-radius:4px; padding:10px; overflow-x:auto; font-size:.8em; }
+.btn { font-size:.75em; background:#fff; border:1px solid #bbb; border-radius:3px; cursor:pointer; }
+.note { background:#e8f1fb; border-left:4px solid #2a78d6; padding: 10px 16px; margin: 18px 0; }
+</style>
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 3.8, dpi = 160, fig.align = "center")
+library(dplyr)
+library(rsample)
+library(recipes)
+library(purrr)
+library(readr)
+library(ggplot2)
+
+blue <- "#2a78d6"
+orange <- "#e8683a"
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(plot.title = element_text(face = "bold"), plot.title.position = "plot",
+          panel.grid.minor = element_blank(), legend.position = "top",
+          legend.justification = "left")
+)
+show_table <- function(x, caption) knitr::kable(x, caption = caption, row.names = FALSE)
+```
+
+```{r helpers}
+# Cleaning and resampling helpers, kept here so the report is a single file.
+draft_predictors <- function(data) {
+  candidates <- c(
+    "class_num", "height_in", "position", "recruit_rank", "unranked",
+    "transfer", "mpg", "usg", "TS_per", "FT_per", "TPA_rate",
+    "TP_per_shrunk", "ftr", "pts_per40", "ast_tov", "ORB_per",
+    "DRB_per", "stl_per", "blk_per", "obpm", "dbpm", "team_adj_em"
+  )
+  intersect(candidates, names(data))
+}
+
+# Set aside the holdout before anything else is learned from the data.
+make_holdout <- function(data, split_by = c("draft_year", "player"), prop = 0.2,
+                         outcome = "drafted", group = "draft_year", seed = 12345) {
+  split_by <- match.arg(split_by)
+  if (split_by == "player") {
+    # Random players, stratified on the outcome (the design used for shots in the paper).
+    set.seed(seed)
+    data$.stratum <- factor(data[[outcome]])
+    split <- rsample::initial_split(data, prop = 1 - prop, strata = .stratum)
+    development <- rsample::training(split)
+    holdout <- rsample::testing(split)
+    development$.stratum <- holdout$.stratum <- NULL
+  } else {
+    # Whole draft classes: the most recent ones, as many as come closest to `prop` of players.
+    years <- sort(unique(data[[group]]), decreasing = TRUE)
+    share <- cumsum(vapply(years, function(y) sum(data[[group]] == y), numeric(1))) / nrow(data)
+    held <- years[seq_len(which.min(abs(share - prop)))]
+    development <- data[!data[[group]] %in% held, , drop = FALSE]
+    holdout <- data[data[[group]] %in% held, , drop = FALSE]
+  }
+  list(development = development, holdout = holdout)
+}
+
+# Five folds inside the development set only.
+make_folds <- function(development, split_by = c("draft_year", "player"), v = 5,
+                       outcome = "drafted", group = "draft_year", seed = 678) {
+  split_by <- match.arg(split_by)
+  set.seed(seed)
+  if (split_by == "player") {
+    development$.stratum <- factor(development[[outcome]])
+    rsample::vfold_cv(development, v = v, strata = .stratum)
+  } else {
+    rsample::group_vfold_cv(development, group = !!rlang::sym(group), v = v,
+                            balance = "observations")
+  }
+}
+
+describe_set <- function(x, label) {
+  tibble::tibble(
+    Set = label,
+    Players = nrow(x),
+    Drafted = sum(x$drafted == 1),
+    `Draft rate` = scales::percent(mean(x$drafted == 1), 0.1),
+    `Draft classes` = paste(sort(unique(x$draft_year)), collapse = ", ")
+  )
+}
+
+position_reference <- function(training, position, variables) {
+  usable <- intersect(variables, names(training))
+  if (!position %in% names(training) || !length(usable)) {
+    return(list(position = position, variables = character(), by_position = list(), global = list()))
+  }
+
+  pos_value <- as.character(training[[position]])
+  pos_value[is.na(pos_value) | pos_value == ""] <- "unknown"
+
+  summarize_values <- function(x) {
+    x <- suppressWarnings(as.numeric(x))
+    x <- x[is.finite(x)]
+    if (!length(x)) return(c(center = 0, scale = 1))
+    center <- stats::median(x)
+    spread <- stats::IQR(x)
+    if (!is.finite(spread) || spread == 0) spread <- stats::sd(x)
+    if (!is.finite(spread) || spread == 0) spread <- 1
+    c(center = center, scale = spread)
+  }
+
+  global <- lapply(usable, function(variable) summarize_values(training[[variable]]))
+  names(global) <- usable
+
+  by_position <- lapply(split(seq_len(nrow(training)), pos_value), function(rows) {
+    lapply(usable, function(variable) summarize_values(training[[variable]][rows])) |>
+      stats::setNames(usable)
+  })
+
+  list(
+    position = position,
+    variables = usable,
+    by_position = by_position,
+    global = global
+  )
+}
+
+apply_position_features <- function(data, reference) {
+  if (!length(reference$variables)) return(data)
+  pos_value <- as.character(data[[reference$position]])
+  pos_value[is.na(pos_value) | pos_value == ""] <- "unknown"
+
+  for (variable in reference$variables) {
+    output_name <- paste0(variable, "_posrel")
+    centers <- scales <- numeric(nrow(data))
+    for (i in seq_len(nrow(data))) {
+      stats_for_group <- reference$by_position[[pos_value[[i]]]][[variable]]
+      if (is.null(stats_for_group)) stats_for_group <- reference$global[[variable]]
+      centers[[i]] <- stats_for_group[["center"]]
+      scales[[i]] <- stats_for_group[["scale"]]
+    }
+    value <- suppressWarnings(as.numeric(data[[variable]]))
+    data[[output_name]] <- (value - centers) / scales
+  }
+
+  if ("height_in" %in% reference$variables) {
+    data$height_vs_position <- suppressWarnings(as.numeric(data$height_in)) -
+      vapply(seq_len(nrow(data)), function(i) {
+        stats_for_group <- reference$by_position[[pos_value[[i]]]][["height_in"]]
+        if (is.null(stats_for_group)) stats_for_group <- reference$global[["height_in"]]
+        stats_for_group[["center"]]
+      }, numeric(1))
+  }
+  data
+}
+
+prepare_one_fold <- function(data, split, outcome = "drafted",
+                             predictors = draft_predictors(data),
+                             position = "position", relative_variables = NULL,
+                             normalize = TRUE, transform_skew = TRUE) {
+  forbidden <- c(
+    "drafted", "first_round", "draft_status", "pick_number", "pick_label",
+    "bt_pick", "nba_team", "bref_draft_year", "draft_class_mismatch",
+    "draft_year", "pid", "player_name", "school", "conf", "power_conf"
+  )
+  leakage <- intersect(predictors, setdiff(forbidden, outcome))
+  if (length(leakage)) {
+    stop("Remove outcome, identifier, or post draft fields from predictors: ",
+         paste(leakage, collapse = ", "))
+  }
+  missing_predictors <- setdiff(predictors, names(data))
+  if (length(missing_predictors)) {
+    stop("Missing predictor columns: ", paste(missing_predictors, collapse = ", "))
+  }
+  if (outcome %in% predictors) stop("The outcome cannot also be a predictor.")
+
+  analysis_raw <- rsample::analysis(split)
+  assessment_raw <- rsample::assessment(split)
+  needed <- unique(c(outcome, predictors, position))
+  needed <- intersect(needed, names(data))
+  analysis_data <- dplyr::select(analysis_raw, dplyr::all_of(needed))
+  assessment_data <- dplyr::select(assessment_raw, dplyr::all_of(needed))
+
+  if (is.null(relative_variables)) {
+    relative_variables <- c(
+      "height_in", "mpg", "usg", "TS_per", "FT_per", "TPA_rate",
+      "TP_per_shrunk", "ftr", "pts_per40", "ast_tov", "ORB_per",
+      "DRB_per", "stl_per", "blk_per", "obpm", "dbpm", "team_adj_em"
+    )
+  }
+  relative_variables <- intersect(relative_variables, predictors)
+  relative_variables <- intersect(relative_variables, names(analysis_data))
+
+  # Position references are learned only from this fold's analysis rows.
+  ref <- position_reference(analysis_data, position, relative_variables)
+  analysis_data <- apply_position_features(analysis_data, ref)
+  assessment_data <- apply_position_features(assessment_data, ref)
+  engineered <- paste0(relative_variables, "_posrel")
+  if ("height_in" %in% relative_variables) engineered <- c(engineered, "height_vs_position")
+  original_predictors <- predictors
+  predictors <- unique(c(predictors, engineered))
+
+  analysis_data[[outcome]] <- factor(analysis_data[[outcome]], levels = c(0, 1))
+  assessment_data[[outcome]] <- factor(assessment_data[[outcome]], levels = c(0, 1))
+
+  formula <- stats::reformulate(predictors, response = outcome)
+  rec <- recipes::recipe(formula, data = analysis_data) |>
+    recipes::step_indicate_na(dplyr::all_of(original_predictors)) |>
+    recipes::step_unknown(recipes::all_nominal_predictors()) |>
+    recipes::step_novel(recipes::all_nominal_predictors()) |>
+    recipes::step_impute_median(recipes::all_numeric_predictors()) |>
+    recipes::step_impute_mode(recipes::all_nominal_predictors())
+
+  skew_candidates <- intersect(
+    c("recruit_rank", "mpg", "usg", "TPA_rate", "ftr", "pts_per40",
+      "FTA", "TPA", "mp_total", "career_FTA", "career_TPA"),
+    predictors
+  )
+  if (transform_skew && length(skew_candidates)) {
+    rec <- recipes::step_YeoJohnson(rec, dplyr::all_of(skew_candidates))
+  }
+  rec <- recipes::step_dummy(rec, recipes::all_nominal_predictors())
+  rec <- recipes::step_zv(rec, recipes::all_predictors())
+  if (normalize) {
+    rec <- recipes::step_normalize(rec, recipes::all_numeric_predictors())
+    # Drop exact linear combinations (checked after centering).
+    rec <- recipes::step_lincomb(rec, recipes::all_numeric_predictors())
+  }
+
+  # prep estimates every recipe statistic from analysis rows; bake applies it to both sets.
+  trained_recipe <- recipes::prep(rec, training = analysis_data, retain = TRUE, verbose = FALSE)
+  analysis_clean <- recipes::bake(trained_recipe, new_data = analysis_data)
+  assessment_clean <- recipes::bake(trained_recipe, new_data = assessment_data)
+
+  # Final check: same columns on both sides, and no missing or infinite values.
+  all_finite <- function(x) {
+    all(vapply(x, function(z) if (is.numeric(z)) all(is.finite(z)) else !anyNA(z), logical(1)))
+  }
+  stopifnot(identical(names(analysis_clean), names(assessment_clean)),
+            all_finite(analysis_clean), all_finite(assessment_clean))
+
+  list(
+    analysis = analysis_clean,
+    assessment = assessment_clean,
+    recipe = trained_recipe,
+    predictors = predictors,
+    analysis_rows = nrow(analysis_clean),
+    assessment_rows = nrow(assessment_clean)
+  )
+}
+
+prepare_fold_set <- function(data, folds, outcome = "drafted",
+                             predictors = draft_predictors(data), ...) {
+  purrr::map(folds$splits, function(split) {
+    prepare_one_fold(
+      data = data,
+      split = split,
+      outcome = outcome,
+      predictors = predictors,
+      ...
+    )
+  })
+}
+
+```
+
+# Introduction
+
+This report prepares the data for predicting whether a college player is drafted (first or second round). It sets aside a **holdout of about 20%** of players, builds **five cross-validation folds inside the remaining 80%**, and cleans every split using only what its own training rows can teach. No model is fit here.
+
+# Data
+
+```{r data}
+candidates <- unique(c(params$data, "players.csv", "data/players.csv", "upload/players.csv"))
+found <- candidates[file.exists(candidates)]
+if (!length(found)) stop("Could not find players.csv. Set the data parameter to its path.")
+players <- read_csv(found[[1]], show_col_types = FALSE)
+
+# recruit_rank is a score where higher is better, but unranked players are coded
+# 101, above the best recruits. Move them below the lowest ranked score.
+players$recruit_rank[players$unranked == 1] <- 0
+
+outcome <- "drafted"
+predictors <- draft_predictors(players)
+stopifnot(outcome %in% names(players), "draft_year" %in% names(players))
+
+parts <- make_holdout(players, params$split_by, params$holdout, seed = params$holdout_seed)
+development <- parts$development
+holdout <- parts$holdout
+by_class <- params$split_by == "draft_year"
+```
+
+The file holds `r format(nrow(players), big.mark = ",")` players from `r length(unique(players$draft_year))` draft classes, of whom `r sum(players$drafted == 1)` were drafted (`r scales::percent(mean(players$drafted == 1), 0.1)`). Draft results, identifiers, school and draft year are not predictors.
+
+```{r inputs}
+groups <- list(
+  Profile = c("class_num", "height_in", "position", "transfer"),
+  Recruiting = c("recruit_rank", "unranked"),
+  `Role and scoring` = c("mpg", "usg", "TS_per", "FT_per", "TPA_rate", "TP_per_shrunk", "ftr", "pts_per40"),
+  `Playmaking, rebounding, defense` = c("ast_tov", "ORB_per", "DRB_per", "stl_per", "blk_per"),
+  `Impact and team` = c("obpm", "dbpm", "team_adj_em")
+)
+show_table(
+  tibble::tibble(Group = names(groups),
+                 Inputs = map_chr(groups, ~ paste(intersect(.x, predictors), collapse = ", "))),
+  "Input groups."
+)
+```
+
+## A first look
+
+These charts use the development set only, so the holdout stays unseen.
+
+```{r class-chart, fig.cap="Players per draft class. The number above each bar is the share drafted."}
+development |>
+  group_by(draft_year) |>
+  summarise(players = n(), rate = mean(drafted == 1)) |>
+  ggplot(aes(factor(draft_year), players)) +
+  geom_col(fill = blue, width = 0.65) +
+  geom_text(aes(label = scales::percent(rate, 0.1)), vjust = -0.5, size = 3.2) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Draft classes in the development set", x = NULL, y = "Players")
+```
+
+```{r recruit-chart, fig.cap="Share drafted by recruiting score (higher is better)."}
+development |>
+  mutate(band = cut(recruit_rank, c(-Inf, 0, 40, 60, 80, 90, 95, Inf),
+                    labels = c("Unranked", "up to 40", "40-60", "60-80", "80-90", "90-95", "95-100"))) |>
+  group_by(band) |>
+  summarise(rate = mean(drafted == 1)) |>
+  ggplot(aes(band, rate)) +
+  geom_col(fill = blue, width = 0.65) +
+  geom_text(aes(label = scales::percent(rate, 1)), vjust = -0.5, size = 3.2) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Draft rate by recruiting score", x = NULL, y = "Share drafted")
+```
+
+# Evaluation design
+
+```{r folds}
+folds <- make_folds(development, params$split_by, params$folds, seed = params$fold_seed)
+```
+
+```{r pipeline, echo=FALSE, fig.height=4.6, fig.cap="The evaluation pipeline. Everything learned from data is learned inside the training side of each split."}
+n <- function(x) format(x, big.mark = ",")
+pct <- function(x) scales::percent(nrow(x) / nrow(players), 1)
+boxes <- tibble::tribble(
+  ~x, ~y, ~w, ~fill, ~label,
+  5, 9, 4.6, "white", paste0("players.csv: ", n(nrow(players)), " players"),
+  3, 7, 4.2, "white", paste0("Development set (", pct(development), "): ", n(nrow(development))),
+  8, 7, 3.4, "white", paste0("Holdout (", pct(holdout), "): ", n(nrow(holdout)), "\nset aside, untouched"),
+  3, 5, 4.2, "#e4f0fb", paste0(params$folds, "-fold cross-validation\ncleaning learned per fold"),
+  3, 3, 4.2, "#e4f0fb", "Model fitting and every choice\n(next step)",
+  8, 3, 3.4, "white", "Final holdout score\n(used once)"
+)
+arrows <- tibble::tribble(
+  ~x, ~y, ~xend, ~yend,
+  4.3, 8.4, 3.2, 7.65,   5.8, 8.4, 7.8, 7.65,
+  3, 6.5, 3, 5.7,        3, 4.3, 3, 3.7,
+  8, 6.3, 8, 3.7,        5.15, 3, 6.25, 3
+)
+ggplot() +
+  geom_segment(data = arrows, aes(x, y, xend = xend, yend = yend), colour = "grey55",
+               arrow = arrow(length = unit(2, "mm"), type = "closed")) +
+  geom_rect(data = boxes, aes(xmin = x - w / 2, xmax = x + w / 2, ymin = y - 0.6, ymax = y + 0.6,
+                              fill = fill), colour = "grey20", linewidth = 0.3) +
+  geom_text(data = boxes, aes(x, y, label = label), size = 3.3, lineheight = 1) +
+  scale_fill_identity() +
+  coord_cartesian(xlim = c(0.7, 9.9), ylim = c(2.2, 9.8)) +
+  theme_void()
+```
+
+## Should players be grouped by draft year?
+
+**Yes.** The goal is to rank a class that has not been drafted yet, so the test should look the same: whole classes the model has never seen. A draft also has a limited number of picks, so players in one class compete with each other. Splitting a class across training and assessment lets a model learn from the very draft it is being scored on.
+
+`r if (by_class) "This report therefore holds out the **most recent classes** and keeps each remaining class entirely within one fold." else "This run uses random players (split_by = player), as the shot paper does. Treat its scores as performance on more players from classes already seen."`
+
+## Holdout
+
+```{r holdout-table}
+show_table(
+  bind_rows(describe_set(development, "Development"), describe_set(holdout, "Holdout")),
+  "The 80/20 split. Whole classes make the shares close to, not exactly, 80 and 20."
+)
+if (by_class) stopifnot(!length(intersect(development$draft_year, holdout$draft_year)))
+stopifnot(!length(intersect(development$pid, holdout$pid)))
+```
+
+## Five folds inside development
+
+Each fold trains on about 80% of the development set and assesses the other 20%. Every development player is assessed exactly once.
+
+```{r fold-table}
+fold_summary <- map2_dfr(folds$splits, seq_along(folds$splits), function(split, i) {
+  train <- analysis(split)
+  test <- assessment(split)
+  tibble::tibble(
+    Fold = i,
+    Train = nrow(train),
+    Assess = nrow(test),
+    `Assess share` = scales::percent(nrow(test) / nrow(development), 0.1),
+    `Train drafted` = sum(train$drafted == 1),
+    `Assess drafted` = sum(test$drafted == 1),
+    `Shared classes` = length(intersect(train$draft_year, test$draft_year)),
+    `Assessed classes` = if (by_class) paste(sort(unique(test$draft_year)), collapse = ", ") else "all, mixed"
+  )
+})
+stopifnot(sum(fold_summary$Assess) == nrow(development))
+if (by_class) stopifnot(all(fold_summary$`Shared classes` == 0))
+show_table(fold_summary, "Cross-validation folds.")
+```
+
+```{r fold-map, fig.height=3.4, fig.cap="Role of each draft class in each fold."}
+roles <- map2_dfr(folds$splits, seq_along(folds$splits), function(split, i) {
+  bind_rows(
+    analysis(split) |> count(draft_year) |> mutate(role = "Train"),
+    assessment(split) |> count(draft_year) |> mutate(role = "Assess")
+  ) |> mutate(fold = paste("Fold", i))
+}) |>
+  bind_rows(expand.grid(draft_year = unique(holdout$draft_year),
+                        fold = paste("Fold", seq_along(folds$splits)), role = "Holdout"))
+if (by_class) {
+  ggplot(roles, aes(factor(draft_year), factor(fold, rev(unique(fold))), fill = role)) +
+    geom_tile(colour = "white", linewidth = 1.2) +
+    scale_fill_manual(values = c(Train = "#cfe0f5", Assess = blue, Holdout = orange), name = NULL) +
+    labs(title = "Which classes train and which are assessed", x = NULL, y = NULL) +
+    theme(panel.grid = element_blank())
+}
+```
+
+# Cleaning inside each split
+
+```{r cleaning-steps, echo=FALSE}
+show_table(tibble::tribble(
+  ~Step, ~`What it does`,
+  "Position features", "Compares each statistic with the training median and spread for the position",
+  "Missing flags", "Marks which original values were missing",
+  "Categories", "Handles missing and unseen levels",
+  "Gaps", "Fills with the training median (numbers) or mode (categories)",
+  "Skew", "Yeo-Johnson transformation on skewed inputs",
+  "Indicators", "Turns categories into 0/1 columns",
+  "Redundant columns", "Removes constant columns and exact linear combinations",
+  "Standardizing", "Rescales to mean 0 and standard deviation 1",
+  "Final check", "Stops on missing or infinite values, or mismatched columns"
+), "Steps learned from training rows only, then applied to the assessment rows.")
+```
+
+```{r clean}
+fold_data <- prepare_fold_set(development, folds, outcome = outcome, predictors = predictors)
+
+# For the final holdout score, the cleaning is relearned on the whole development set.
+combined <- bind_rows(development, holdout)
+holdout_split <- make_splits(
+  list(analysis = seq_len(nrow(development)),
+       assessment = nrow(development) + seq_len(nrow(holdout))),
+  data = combined
+)
+holdout_data <- prepare_one_fold(combined, holdout_split, outcome = outcome, predictors = predictors)
+```
+
+```{r shapes}
+shape <- function(x, label) {
+  tibble::tibble(Split = label, `Train rows` = nrow(x$analysis),
+                 `Assess rows` = nrow(x$assessment), Columns = ncol(x$analysis))
+}
+show_table(
+  bind_rows(imap_dfr(fold_data, ~ shape(.x, paste("Fold", .y))),
+            shape(holdout_data, "Development to holdout")),
+  "Cleaned data. Every split passed the final check."
+)
+```
+
+# Limitations
+
+- **Order in time.** `r if (by_class) "Within the five folds, a model can train on later draft classes and be assessed on earlier ones. The holdout of the most recent classes is the cleaner test of predicting forward in time, so it should be scored only once, with the final model." else "Random player splits mix draft classes and years, so they do not test predicting forward in time."`
+- **Uneven splits.** `r if (by_class) "Keeping classes whole means the holdout and the folds are only close to 80/20, not exact." else "Players from the same draft class appear in both training and assessment."`
