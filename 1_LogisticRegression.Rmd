@@ -61,7 +61,7 @@ NBA, so a false positive is an overvalued prospect, not necessarily a "bust."
 
 # Load the team's data setup
 
-We reuse the team's setup in **`0_DataPrep.Rmd`** (it must be in the same folder, with
+We reuse the team's setup in **`Data Transformation.Rmd`** (it must be in the same folder, with
 `players.csv`). We run these of its chunks:
 
 * `setup` and `helpers`: packages and the cleaning functions
@@ -78,7 +78,7 @@ run_prep_chunks <- function(file, labels) {
     eval(parse(text = lines[(start + 1):(end - 1)]), envir = knitr::knit_global())
   }
 }
-run_prep_chunks("0_DataPrep.Rmd", c("setup", "helpers", "data", "folds"))
+run_prep_chunks("Data Transformation.Rmd", c("setup", "helpers", "data", "folds"))
 knitr::opts_chunk$set(warning = FALSE, message = FALSE)
 
 library(caret)   # confusionMatrix
@@ -89,7 +89,7 @@ library(ROCR)    # ROC-AUC
 
 ## Switch the target to first round and clean each fold
 
-`0_DataPrep.Rmd` is set up to predict `drafted` (any round). Our goal is the **first
+`Data Transformation.Rmd` is set up to predict `drafted` (any round). Our goal is the **first
 round**, so we run its cleaning step here with `first_round` as the target. We use
 the same folds, the same holdout and the same cleaning functions. Each fold is still
 cleaned using only its own training rows (position-relative stats, missing-value
