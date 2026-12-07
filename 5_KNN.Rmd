@@ -1,0 +1,438 @@
+---
+title: "NBA Draft Prediction — KNN"
+subtitle: "Predicting first-round picks: 5-fold cross-validation, then one final score on the holdout"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+params:
+  data: "players.csv"
+  split_by: "draft_year"
+  holdout: 0.2
+  folds: 5
+  holdout_seed: 12345
+  fold_seed: 678
+---
+
+```{r options, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# What this file does
+
+Our goal is to predict whether an NCAA player will be **selected in the first round**
+of the NBA Draft, based on his final college season. The model is a data-driven
+second opinion for NBA front offices. A first-round contract runs four years, from
+about $15 million (pick 30) to $67 million (pick 1), with the first two years
+guaranteed, so a wasted first-round pick hurts a team on the court and under the
+salary cap.
+
+This is one of our **six first-level models** (logistic regression, random forest,
+XGBoost, neural network, KNN and a boosted C5.0 decision tree). Their predictions are later combined in a stacked
+model. This file builds the **KNN** model, and the model **runs twice**:
+
+1. **First run: through the 5 folds.** The model trains on four folds and predicts
+   the fifth, five times over. This gives an honest score, because every prediction
+   is for draft classes the model didn't see while training.
+2. **Second run: on the whole development set.** The model trains once on all the
+   development players (2010–2022 drafts) and predicts the **holdout** (the 2023–2025
+   drafts), which was kept aside the whole time. That's the final, one-time test.
+
+Both runs are scored with:
+
+* **ROC-AUC**: does the model give real first-rounders higher probabilities than
+  everyone else? 0.5 = coin flip, 1.0 = perfect ranking.
+* **Kappa**: are its yes/no calls right beyond what chance would give? This matters
+  because only about **3% of players go in the first round**, so a model that says
+  "nobody is a first-rounder" would be 97% accurate but have a Kappa of 0. Course
+  scale: Poor < .2, Fair .2–.4, Moderate .4–.6, Good .6–.8, Very good .8–1.
+
+**Which mistake matters most.** A **false positive** is a player the model rates as a
+first-rounder who actually went later or undrafted. For a team, acting on it means
+spending a first-round pick (and a guaranteed contract) on the wrong player. A
+**false negative** is a first-rounder the model didn't rate highly, so the team passes
+and another team takes him. **False positives are the costlier mistake for a team.**
+Note that the model predicts *where* a player is drafted, not how he performs in the
+NBA, so a false positive is an overvalued prospect, not necessarily a "bust."
+
+# Load the team's data setup
+
+We reuse the team's setup in **`0_DataPrep.Rmd`** (it must be in the same folder, with
+`players.csv`). We run these of its chunks:
+
+* `setup` and `helpers`: packages and the cleaning functions
+* `data`: reads `players.csv` and sets aside the **holdout** (the 2023–2025 drafts)
+* `folds`: builds the **5 folds** inside the development set, keeping each draft
+  class whole inside one fold
+
+```{r load_prep}
+run_prep_chunks <- function(file, labels) {
+  lines <- readLines(file)
+  for (lab in labels) {
+    start <- grep(paste0("^```\\{r ", lab, "[,}]"), lines)
+    end   <- start + which(grepl("^```\\s*$", lines[(start + 1):length(lines)]))[1]
+    eval(parse(text = lines[(start + 1):(end - 1)]), envir = knitr::knit_global())
+  }
+}
+run_prep_chunks("0_DataPrep.Rmd", c("setup", "helpers", "data", "folds"))
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+library(caret)   # confusionMatrix
+library(irr)     # kappa2 for Kappa
+library(ROCR)    # ROC-AUC
+library(class)
+```
+
+## Switch the target to first round and clean each fold
+
+`0_DataPrep.Rmd` is set up to predict `drafted` (any round). Our goal is the **first
+round**, so we run its cleaning step here with `first_round` as the target. We use
+the same folds, the same holdout and the same cleaning functions. Each fold is still
+cleaned using only its own training rows (position-relative stats, missing-value
+flags, median fill, skew fix, dummies, standardizing). The full development set is
+cleaned the same way for the holdout test.
+
+```{r clean_first_round}
+outcome <- "first_round"
+
+# Cleaned data for each of the 5 folds
+fold_data <- prepare_fold_set(development, folds, outcome = outcome, predictors = predictors)
+
+# Cleaned data for the final run: learn the cleaning on all development players,
+# then apply it to the holdout
+combined <- bind_rows(development, holdout)
+holdout_split <- make_splits(
+  list(analysis = seq_len(nrow(development)),
+       assessment = nrow(development) + seq_len(nrow(holdout))),
+  data = combined)
+holdout_data <- prepare_one_fold(combined, holdout_split, outcome = outcome,
+                                 predictors = predictors)
+
+table(development[[outcome]])     # development: not first round vs first round
+table(holdout[[outcome]])         # holdout
+sort(unique(holdout$draft_year))  # holdout draft classes
+ncol(fold_data[[1]]$analysis) - 1 # number of cleaned predictors
+```
+
+```{r helpers_models}
+# Turn the factor target (levels "0", "1") into numbers 0/1
+as_num <- function(y) as.numeric(as.character(y))
+
+# Kappa and ROC-AUC for one set of predictions.
+# cutoff = 0.5 turns a probability into a yes/no prediction (course default).
+get_metrics <- function(actual, prob, cutoff = 0.5) {
+  pred  <- ifelse(prob > cutoff, 1, 0)
+  kappa <- kappa2(data.frame(actual, pred))$value
+  auc   <- unlist(ROCR::performance(ROCR::prediction(prob, actual), "auc")@y.values)  # ROCR:: because neuralnet also has a prediction()
+  c(kappa = kappa, auc = auc)
+}
+```
+
+# The model: KNN
+
+KNN predicts a player's outcome from the *k* most similar past players. Similarity is
+measured by distance between their cleaned, standardized statistics. KNN doesn't
+"train": the training players simply *are* the model, so `fit_model` just stores them.
+
+**Choosing k:** the rule of thumb k ≈ √(training rows) ≈ 87 doesn't work well here.
+Among 87 neighbors, first-rounders would almost never be the majority because only
+about 3% of players go in the first round. A smaller odd k = 15 lets the model pick
+up clusters of similar first-round players.
+
+```{r model_functions}
+fit_model <- function(train) train
+predict_prob <- function(model, test) {
+  inputs <- setdiff(names(model), outcome)
+  pred <- knn(train = model[, inputs], test = test[, inputs],
+              cl = model[[outcome]], k = 15, prob = TRUE)
+  # attr(..., "prob") is the vote share of the WINNING class, not P(first round).
+  # If the winner is "0", the chance of "1" is 1 minus that share.
+  vote <- attr(pred, "prob")
+  ifelse(pred == "1", vote, 1 - vote)
+}
+```
+
+KNN probabilities come in steps of 1/15, so its ROC-AUC is usually a little lower than
+models that give smooth probabilities.
+
+# First run: 5-fold cross-validation
+
+For each fold, the model trains on that fold's cleaned training rows and predicts its
+cleaned assessment rows. We keep every player's prediction (his **out-of-fold
+probability**). The stacked model uses these, because none of them came from a model
+that saw that player.
+
+```{r cv_run}
+cv_results <- data.frame()
+oof <- data.frame()
+
+for (k in seq_along(fold_data)) {
+  train <- fold_data[[k]]$analysis
+  test  <- fold_data[[k]]$assessment
+
+  model  <- fit_model(train)
+  prob   <- predict_prob(model, test)
+  actual <- as_num(test[[outcome]])
+
+  # Which development players were in this fold's assessment set
+  rows <- rsample::complement(folds$splits[[k]])
+  oof <- rbind(oof, data.frame(pid = development$pid[rows],
+                               draft_year = development$draft_year[rows],
+                               actual = actual, prob = prob, fold = k))
+  cv_results <- rbind(cv_results, data.frame(fold = k, t(get_metrics(actual, prob))))
+}
+
+cv_results                                    # Kappa and AUC in each fold
+colMeans(cv_results[, c("kappa", "auc")])     # cross-validated score
+apply(cv_results[, c("kappa", "auc")], 2, sd) # how much the folds disagree
+```
+
+**How to read this:** the averages are the model's cross-validated score. The
+standard deviation shows how steady it is across different groups of draft classes.
+A big spread means the model does well on some draft years and poorly on others.
+
+```{r cv_confusion}
+# One confusion matrix that pools every development player's out-of-fold prediction
+confusionMatrix(as.factor(ifelse(oof$prob > 0.5, 1, 0)), as.factor(oof$actual),
+                positive = "1")
+```
+
+In this matrix, the **false positives** (predicted 1, actually 0) are the costly
+mistakes: players the model would spend a first-round pick on who went later or
+undrafted. **Pos Pred Value** (precision) is the share of players the model flags as
+first-rounders who really were, so for a front office it's the number to watch.
+**Sensitivity** is the share of real first-rounders the model catches.
+
+# Second run: whole development set, scored once on the holdout
+
+Now the model trains on **all** development players (2010–2022 drafts) and predicts the
+holdout (2023–2025), which no step so far has touched. This score is used **once**,
+as the final check, and we don't tune anything based on it.
+
+```{r final_run}
+final_model    <- fit_model(holdout_data$analysis)
+holdout_prob   <- predict_prob(final_model, holdout_data$assessment)
+holdout_actual <- as_num(holdout_data$assessment[[outcome]])
+
+holdout_metrics <- get_metrics(holdout_actual, holdout_prob)
+holdout_metrics
+confusionMatrix(as.factor(ifelse(holdout_prob > 0.5, 1, 0)), as.factor(holdout_actual),
+                positive = "1")
+```
+
+**Cross-validation vs. holdout:** if the holdout Kappa and AUC are close to the
+cross-validated averages, the model holds up on the newest draft classes. If they're
+clearly lower, the model may depend on patterns from older drafts that have changed.
+One more reason the holdout matters: inside the 5 folds, a model can train on *later*
+draft classes and be tested on *earlier* ones. The holdout is the only test that
+predicts forward in time, the way a team would use the model.
+
+# Biggest misses
+
+These tables show which players this model got most wrong, across all 2010–2025
+drafts. Each development player's out-of-fold prediction is combined with each
+holdout player's prediction from the final model.
+
+* **Most likely false positives:** non-first-rounders the model rated highest. These
+  are the overvalued prospects a team would regret spending a first-round pick on.
+* **Most likely false negatives:** first-rounders the model rated lowest. These are
+  players the numbers didn't support, who were picked anyway.
+
+```{r biggest_misses}
+all_pred <- rbind(oof[, c("pid", "actual", "prob")],
+                  data.frame(pid = holdout$pid, actual = holdout_actual, prob = holdout_prob))
+info <- as.data.frame(players[, c("pid", "player_name", "draft_year", "position",
+                                  "ht", "class_year", "pick_number")])
+misses <- merge(all_pred, info, by = "pid")
+misses$pick <- ifelse(is.na(misses$pick_number), "undrafted", misses$pick_number)
+misses$prob <- round(misses$prob, 3)
+show_cols <- c("player_name", "draft_year", "position", "ht", "class_year", "pick", "prob")
+
+fp_all <- misses[misses$actual == 0, ]
+fn_all <- misses[misses$actual == 1, ]
+knitr::kable(head(fp_all[order(-fp_all$prob), show_cols], 10), row.names = FALSE,
+             col.names = c("Player", "Draft year", "Position", "Height", "Class", "Pick", "Probability"),
+             caption = "Most likely false positives (not first round, rated highest)")
+knitr::kable(head(fn_all[order(fn_all$prob), show_cols], 10), row.names = FALSE,
+             col.names = c("Player", "Draft year", "Position", "Height", "Class", "Pick", "Probability"),
+             caption = "Most likely false negatives (first round, rated lowest)")
+```
+
+*Look for patterns:* our preliminary logistic regression found that false positives
+tend to be young (1–2 college years), big for their position and taken in the second
+round, while false negatives tend to be 4-year players, undersized for their
+position and taken late in the first round. Check whether this model shows the
+same pattern. Remember that the model only sees numbers. It can't capture the
+"eye test," so it should support a team's scouting, not replace it.
+
+# Save results for the comparison and the stacked model
+
+```{r save}
+saveRDS(list(cv = cv_results, holdout = holdout_metrics), "fr_results_knn.rds")
+saveRDS(oof, "fr_oof_knn.rds")   # out-of-fold probabilities (development players)
+saveRDS(data.frame(pid = holdout$pid, draft_year = holdout$draft_year,
+                   actual = holdout_actual, prob = holdout_prob),
+        "fr_holdout_knn.rds")    # holdout probabilities from the final model
+```
+
+The file names start with `fr_` (first round), so they don't mix with the older
+results for `drafted`.
+
+# Comparison of the six models
+
+This chunk reads the saved results of every model file knitted so far. **Knit the
+files in order (1 LR, 2 RF, 3 XGBoost, 4 ANN, 5 KNN, 6 C5.0).** File 6 then shows all six.
+
+```{r compare}
+files <- c("Logistic Regression" = "fr_results_lr.rds",
+           "Random Forest"       = "fr_results_rf.rds",
+           "XGBoost"             = "fr_results_xgb.rds",
+           "Neural Network"      = "fr_results_ann.rds",
+           "KNN"                 = "fr_results_knn.rds",
+           "Boosted C5.0"        = "fr_results_c50.rds")
+files <- files[file.exists(files)]
+
+comparison <- do.call(rbind, lapply(names(files), function(m) {
+  r <- readRDS(files[m])
+  data.frame(model         = m,
+             cv_kappa      = round(mean(r$cv$kappa), 3),
+             cv_kappa_sd   = round(sd(r$cv$kappa), 3),
+             cv_auc        = round(mean(r$cv$auc), 3),
+             cv_auc_sd     = round(sd(r$cv$auc), 3),
+             holdout_kappa = round(r$holdout[["kappa"]], 3),
+             holdout_auc   = round(r$holdout[["auc"]], 3))
+}))
+comparison[order(-comparison$cv_kappa), ]
+
+par(mfrow = c(1, 2), mar = c(10, 4, 3, 1))   # wider bottom margin so model names fit
+barplot(t(as.matrix(comparison[, c("cv_kappa", "holdout_kappa")])),
+        beside = TRUE, names.arg = comparison$model, las = 2, cex.names = 0.7,
+        ylim = c(0, 1), main = "Kappa", legend.text = c("5-fold CV", "Holdout"),
+        args.legend = list(x = "topright", cex = 0.7))
+barplot(t(as.matrix(comparison[, c("cv_auc", "holdout_auc")])),
+        beside = TRUE, names.arg = comparison$model, las = 2, cex.names = 0.7,
+        ylim = c(0, 1), main = "ROC-AUC")
+par(mfrow = c(1, 1), mar = c(5, 4, 4, 2) + 0.1)   # reset to normal
+```
+
+**How to compare the models:**
+
+* **Pick the best model by cross-validated Kappa.** Kappa shows whether the model gets
+  the actual yes/no calls right, including the borderline prospects. That's where the
+  models differ most.
+* **ROC-AUC will likely be high for every model**, because most players are easy to
+  rank as non-first-rounders. Use it as a second check, not the main one.
+* **Use the standard deviations to judge reliability.** Between two models with similar
+  averages, the one with the smaller spread is more dependable from one draft class
+  to the next.
+* **Use the holdout columns to confirm the ranking, not to choose the model.** The
+  holdout is the newest drafts, so it's the best preview of how the model would do on
+  next year's class.
+* **For a front office, also compare precision** (Pos Pred Value in each confusion
+  matrix). A model with slightly lower Kappa but fewer false positives may be the
+  safer second opinion, because false positives are the expensive mistake.
+
+## What our results show
+
+| Model | CV Kappa (sd) | CV AUC | Holdout Kappa | Holdout AUC | CV precision | CV false positives | CV first-rounders caught |
+|---|---|---|---|---|---|---|---|
+| Logistic Regression | **0.710** (0.059) | **0.990** | **0.715** | 0.990 | 76% | 60 | 190 of 282 (67%) |
+| Neural Network | 0.709 (0.054) | 0.985 | 0.685 | 0.990 | 74% | 69 | **196 of 282 (70%)** |
+| XGBoost | 0.641 (**0.038**) | 0.989 | 0.654 | 0.990 | 75% | 55 | 163 of 282 (58%) |
+| Random Forest | 0.610 (0.124) | 0.989 | 0.611 | 0.985 | **87%** | **21** | 137 of 282 (49%) |
+| Boosted C5.0 | 0.655 (0.049) | 0.976 | 0.588 | 0.968 | 77% | 48 | 165 of 282 (59%) |
+| KNN | 0.500 (0.178) | 0.964 | 0.603 | 0.943 | 84% | **21** | 107 of 282 (38%) |
+
+*Precision, false positives and first-rounders caught come from each file's pooled
+cross-validation confusion matrix (cutoff 0.5).*
+
+**1. Every model ranks prospects very well.** AUC is 0.94–0.99 for all six, in both
+runs. Given a list of college players, every model puts real first-rounders near the
+top. The models differ in where they draw the yes/no line.
+
+**2. Logistic regression is the best overall model.** It has the highest
+cross-validated Kappa (0.710) and AUC (0.990), and it scores just as well on the
+2023–2025 holdout (Kappa 0.715). The neural network is essentially tied in
+cross-validation (0.709) but drops on the holdout (0.685) and is much harder to
+explain. Since the simplest model is also the best, the main signals of a first-round
+pick (class year, recruiting score, team strength and efficient production relative
+to position) mostly add up on their own.
+
+**3. Most models hold up on the newest drafts.** Logistic regression, XGBoost and KNN
+score the same or better on the holdout than in cross-validation. The neural network
+drops a little (0.709 to 0.685), and the boosted C5.0 drops the most (0.655 to 0.588). This is the test that predicts forward in time, the way a
+team would use the model, so it's encouraging.
+
+**4. There's a clear trade-off between catching first-rounders and avoiding false
+positives.** Logistic regression and the neural network catch the most first-rounders
+(67–70%), but they also make the most false positives (60–69). Random forest and KNN
+are the most **precise**: about 85% of the players they flag really went in the first
+round, with only 21 false positives each. But they miss half or more of the real
+first-rounders. Kappa rewards balance, which is why logistic regression wins on Kappa.
+For a front office worried about wasting a pick, the random forest is the most
+cautious second opinion, at the cost of flagging fewer players.
+
+**5. KNN and random forest are the least stable.** Their Kappa swings a lot between
+folds (sd 0.178 and 0.124). Fold 2 is hard for both (KNN Kappa 0.23). XGBoost is the
+most stable model (Kappa sd 0.038, AUC sd 0.001), and the boosted C5.0 is in between
+(sd 0.049).
+
+**6. Boosting: neither boosted tree beats logistic regression.** We tried two boosted
+decision-tree models. The boosted C5.0 has a slightly higher cross-validated Kappa than
+XGBoost (0.655 vs. 0.641), but a lower AUC (0.976 vs. 0.989), and it drops much more on
+the holdout (0.588 vs. 0.654). XGBoost's many small, careful steps hold up better on
+new draft classes than C5.0's 10 large trees. Both land behind the simpler logistic
+regression.
+
+**7. The cost matrix didn't pay off at this level, in either test.** Making a false
+positive cost 3 times as much as a false negative did cut false positives, but it
+added more missed first-rounders, and Kappa fell:
+
+| Cost test (5-fold CV) | False positives | False negatives | Kappa | Total cost (FP × 3 + FN) |
+|---|---|---|---|---|
+| XGBoost, plain | 55 | 119 | 0.641 | 284 |
+| XGBoost, false positives weighted 3× | 48 | 139 | 0.592 | 283 |
+| Boosted C5.0, plain | 48 | 117 | 0.655 | 261 |
+| Boosted C5.0, with cost matrix | 43 | 135 | 0.612 | 264 |
+
+By our own 3-to-1 costs, the totals are essentially unchanged. The extra caution saved
+5–7 wasted picks but cost 18–20 missed first-rounders, so it bought nothing overall.
+A better place to test the cost idea is the stacked model, by choosing its cutoff.
+
+**8. The biggest misses follow the pattern from our preliminary analysis.**
+
+* **False positives** (rated as first-rounders, but weren't) are mostly **freshmen and
+  sophomores**, often **bigs or tall wings**, taken **early in the second round**. The
+  same names appear across models: Bol Bol (7'2" Fr, pick 44), Kyle Filipowski (7'0"
+  So, pick 32), Will Barton (So, pick 40), Ignas Brazdeikis (Fr, pick 47), Kendall Brown
+  (Fr, pick 48) and Deyonta Davis (Fr, pick 31). Young, productive, high-recruit players
+  look like first-rounders on paper, and teams passed on them anyway.
+* **False negatives** (first-rounders the models rated lowest) are almost all **seniors**
+  picked **late in the first round** (picks 26–30): Miles Plumlee, Josh Huestis, Larry
+  Nance Jr., C.J. Wilcox, Festus Ezeli and Jimmy Butler. Older players are strongly
+  penalized by the numbers (class year is the top input in XGBoost and among the
+  strongest in logistic regression), so the seniors teams still took are the ones the
+  model misses. The boosted C5.0 shows the same pattern (Bol Bol, Filipowski, Barton,
+  Brazdeikis on one side; Ezeli, Plumlee, Butler, Wilcox on the other).
+* **Jimmy Butler** (pick 30 in 2011, rated near 0% by every model) shows the limit of a
+  numbers-only model. Teams that trusted their scouting over the numbers found a future
+  star. The model should support scouting, not replace it.
+
+**Next step for the stacked model:** the models make different kinds of mistakes, with
+logistic regression and the neural network flagging more players and random forest and
+KNN fewer. So combining them should help. The stacked model can also choose a cutoff
+that reflects the higher cost of a false positive. The out-of-fold probabilities
+(`fr_oof_*.rds`) and holdout probabilities (`fr_holdout_*.rds`) are saved for it.
+
+## This model in the comparison
+
+**KNN is the weakest and least stable model.** Its cross-validated Kappa is 0.500
+(sd 0.178), and fold 2 is only 0.23. It's very precise (84% in CV and 94% on the
+holdout, with just 2 false positives), but it catches only 38–45% of first-rounders.
+Among a player's 15 nearest neighbors, first-rounders are rarely the majority, so
+KNN only flags the most obvious prospects. Its holdout Kappa (0.603) is better than its
+CV average, but with only 71 holdout first-rounders, that could easily be chance.
